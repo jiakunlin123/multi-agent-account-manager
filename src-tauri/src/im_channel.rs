@@ -34,9 +34,105 @@ const QQ_INTENT_GROUP_AND_C2C: u64 = 1 << 25; // 33554432
 
 const WECHAT_CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 const WECHAT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+const WECHAT_FILE_MAX_BYTES: usize = 50 * 1024 * 1024;
 const WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES: usize = 10 * 1024 * 1024;
 const WECHAT_MAX_IMAGES_PER_MSG: usize = 6;
+const WECHAT_MAX_FILES_PER_MSG: usize = 6;
+const WECHAT_MAX_ATTACHMENTS_PER_MSG: usize = 6;
 const WECHAT_CDN_UPLOAD_MAX_RETRIES: usize = 3;
+
+pub fn sanitize_wechat_filename(raw: &str, fallback_index: usize) -> String {
+  let base = raw
+    .trim()
+    .rsplit(['/', '\\'])
+    .next()
+    .unwrap_or("")
+    .trim();
+  let cleaned: String = base
+    .chars()
+    .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
+    .take(160)
+    .collect();
+  let trimmed = cleaned.trim().trim_matches('.');
+  if trimmed.is_empty() {
+    format!("wechat-file-{fallback_index}.bin")
+  } else {
+    cleaned.trim().to_string()
+  }
+}
+
+pub fn infer_file_mime_type(file_name: &str, bytes: &[u8]) -> &'static str {
+  if let Some((_, ext)) = file_name.trim().rsplit_once('.') {
+    let ext_l = ext.to_ascii_lowercase();
+    let by_ext = match ext_l.as_str() {
+      "pdf" => Some("application/pdf"),
+      "doc" => Some("application/msword"),
+      "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+      "xls" => Some("application/vnd.ms-excel"),
+      "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+      "ppt" => Some("application/vnd.ms-powerpoint"),
+      "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+      "txt" | "log" | "ini" | "toml" | "cfg" | "conf" => Some("text/plain"),
+      "md" | "markdown" => Some("text/markdown"),
+      "csv" => Some("text/csv"),
+      "tsv" => Some("text/tab-separated-values"),
+      "json" => Some("application/json"),
+      "xml" => Some("application/xml"),
+      "yaml" | "yml" => Some("application/x-yaml"),
+      "html" | "htm" => Some("text/html"),
+      "css" => Some("text/css"),
+      "js" | "mjs" | "cjs" => Some("text/javascript"),
+      "ts" | "tsx" | "jsx" => Some("text/plain"),
+      "py" | "rs" | "c" | "cc" | "cpp" | "h" | "hpp" | "java" | "go" | "sh" | "sql" => {
+        Some("text/plain")
+      }
+      "zip" => Some("application/zip"),
+      "gz" | "tgz" => Some("application/gzip"),
+      "tar" => Some("application/x-tar"),
+      "7z" => Some("application/x-7z-compressed"),
+      "rar" => Some("application/vnd.rar"),
+      "png" => Some("image/png"),
+      "jpg" | "jpeg" => Some("image/jpeg"),
+      "gif" => Some("image/gif"),
+      "webp" => Some("image/webp"),
+      "svg" => Some("image/svg+xml"),
+      "bmp" => Some("image/bmp"),
+      "mp3" => Some("audio/mpeg"),
+      "wav" => Some("audio/wav"),
+      "m4a" => Some("audio/mp4"),
+      "ogg" => Some("audio/ogg"),
+      "flac" => Some("audio/flac"),
+      "aac" => Some("audio/aac"),
+      _ => None,
+    };
+    if let Some(m) = by_ext {
+      return m;
+    }
+  }
+  if bytes.starts_with(b"%PDF-") {
+    return "application/pdf";
+  }
+  if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    return "image/png";
+  }
+  if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+    return "image/jpeg";
+  }
+  if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+    return "image/gif";
+  }
+  if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    return "image/webp";
+  }
+  if bytes.starts_with(b"PK\x03\x04") {
+    return "application/zip";
+  }
+  let sample = &bytes[..bytes.len().min(4096)];
+  if !sample.is_empty() && !sample.contains(&0) && std::str::from_utf8(sample).is_ok() {
+    return "text/plain";
+  }
+  "application/octet-stream"
+}
 
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
   const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -436,8 +532,23 @@ pub struct WechatInboundImage {
   pub media_aes_key_b64: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WechatInboundFile {
+  pub encrypt_query_param: String,
+  pub full_url: Option<String>,
+  pub media_aes_key_b64: Option<String>,
+  pub file_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImOutboundImage {
+  pub bytes: Vec<u8>,
+  pub mime_type: String,
+  pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImOutboundFile {
   pub bytes: Vec<u8>,
   pub mime_type: String,
   pub name: String,
@@ -447,6 +558,7 @@ pub struct ImOutboundImage {
 pub struct ImTurnReply {
   pub text: String,
   pub images: Vec<ImOutboundImage>,
+  pub files: Vec<ImOutboundFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,6 +573,7 @@ pub struct InboundMessage {
   pub reply_token: String,
   pub text: String,
   pub wechat_images: Vec<WechatInboundImage>,
+  pub wechat_files: Vec<WechatInboundFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -714,7 +827,7 @@ impl OutboundSink {
       }
     }
 
-    if reply.images.is_empty() {
+    if reply.images.is_empty() && reply.files.is_empty() {
       return match first_err {
         Some(err) => Err(err),
         None => Ok(()),
@@ -729,7 +842,7 @@ impl OutboundSink {
         to_user_id,
         context_token,
       } => {
-        let mut failed_count = 0usize;
+        let mut failed_images = 0usize;
         for img in reply.images.iter().take(WECHAT_MAX_IMAGES_PER_MSG) {
           if let Err(err) = upload_and_send_wechat_image(
             client,
@@ -742,15 +855,42 @@ impl OutboundSink {
           .await
           {
             eprintln!("[im_channel] 微信发送图片失败 ({}): {err}", img.name);
-            failed_count += 1;
+            failed_images += 1;
             if first_err.is_none() {
               first_err = Some(err);
             }
           }
         }
-        if failed_count > 0 {
+        let mut failed_files = 0usize;
+        for file in reply.files.iter().take(WECHAT_MAX_FILES_PER_MSG) {
+          if let Err(err) = upload_and_send_wechat_file(
+            client,
+            base_url,
+            bot_token,
+            to_user_id,
+            context_token,
+            file,
+          )
+          .await
+          {
+            eprintln!("[im_channel] 微信发送文件失败 ({}): {err}", file.name);
+            failed_files += 1;
+            if first_err.is_none() {
+              first_err = Some(err);
+            }
+          }
+        }
+        if failed_images > 0 || failed_files > 0 {
+          let mut parts = Vec::new();
+          if failed_images > 0 {
+            parts.push(format!("{failed_images} 张图片"));
+          }
+          if failed_files > 0 {
+            parts.push(format!("{failed_files} 个文件"));
+          }
           let notice = format!(
-            "（有 {failed_count} 张图片转发到微信失败，请在叠号桌面端查看原图）"
+            "（有 {} 转发到微信失败，请在叠号桌面端查看）",
+            parts.join("、")
           );
           let _ = self.send_text(&notice).await;
         }
@@ -758,7 +898,7 @@ impl OutboundSink {
       OutboundSink::Qq { .. } => {
         if reply.text.trim().is_empty() {
           let _ = self
-            .send_text("（AI 返回了图片，当前 QQ 通道暂不支持转发图片，请在叠号桌面端查看）")
+            .send_text("（AI 返回了附件，当前 QQ 通道暂不支持转发图片/文件，请在叠号桌面端查看）")
             .await;
         }
       }
@@ -829,38 +969,74 @@ pub fn build_wechat_image_send_payload(
   })
 }
 
-async fn upload_and_send_wechat_image(
+pub fn build_wechat_file_send_payload(
+  to_user_id: &str,
+  context_token: &str,
+  download_param: &str,
+  aeskey_hex: &str,
+  file_name: &str,
+  raw_size: usize,
+) -> Value {
+  let client_id = format!("dh-{}", Uuid::new_v4().simple());
+  let aes_key_b64 = BASE64.encode(aeskey_hex.as_bytes());
+  let safe_name = sanitize_wechat_filename(file_name, 1);
+  json!({
+    "msg": {
+      "from_user_id": "",
+      "to_user_id": to_user_id,
+      "client_id": client_id,
+      "message_type": 2,
+      "message_state": 2,
+      "context_token": context_token,
+      "item_list": [{
+        "type": 4,
+        "file_item": {
+          "media": {
+            "encrypt_query_param": download_param,
+            "aes_key": aes_key_b64,
+            "encrypt_type": 1
+          },
+          "file_name": safe_name,
+          "len": raw_size.to_string()
+        }
+      }]
+    },
+    "base_info": {
+      "channel_version": "1.0.3"
+    }
+  })
+}
+
+struct WechatCdnUploaded {
+  download_param: String,
+  aeskey_hex: String,
+  rawsize: usize,
+  ciphertext_len: usize,
+}
+
+async fn upload_bytes_to_wechat_cdn(
   client: &reqwest::Client,
   base_url: &str,
   bot_token: &str,
   to_user_id: &str,
-  context_token: &str,
-  image: &ImOutboundImage,
-) -> Result<(), String> {
-  if image.bytes.is_empty() {
-    return Err("待发送图片内容为空".to_string());
-  }
-  let plaintext = maybe_compress_image_for_wechat(image.bytes.clone());
-  if plaintext.len() > WECHAT_IMAGE_MAX_BYTES {
-    return Err(format!(
-      "图片体积过大（{} 字节，超过 20MB 上限）",
-      plaintext.len()
-    ));
-  }
+  media_type: u8,
+  plaintext: &[u8],
+  label: &str,
+) -> Result<WechatCdnUploaded, String> {
   let rawsize = plaintext.len();
-  let rawfilemd5 = md5_hex(&plaintext);
+  let rawfilemd5 = md5_hex(plaintext);
   let aeskey_bytes: [u8; 16] = rand::random();
   let aeskey_hex = encode_hex_lower(&aeskey_bytes);
   let filekey_bytes: [u8; 16] = rand::random();
   let filekey = encode_hex_lower(&filekey_bytes);
-  let ciphertext = encrypt_aes_128_ecb_pkcs7(&plaintext, &aeskey_bytes);
+  let ciphertext = encrypt_aes_128_ecb_pkcs7(plaintext, &aeskey_bytes);
   let filesize = ciphertext.len();
 
   let norm_base = normalize_wechat_base_url(base_url);
   let get_upload_url = format!("{norm_base}/ilink/bot/getuploadurl");
   let upload_req = json!({
     "filekey": filekey,
-    "media_type": 1,
+    "media_type": media_type,
     "to_user_id": to_user_id,
     "rawsize": rawsize,
     "rawfilemd5": rawfilemd5,
@@ -877,24 +1053,24 @@ async fn upload_and_send_wechat_image(
     .json(&upload_req)
     .send()
     .await
-    .map_err(|e| format!("请求微信图片上传凭证失败: {e}"))?;
+    .map_err(|e| format!("请求微信{label}上传凭证失败: {e}"))?;
   let status = resp.status();
   let body = resp.text().await.unwrap_or_default();
   if !status.is_success() {
     return Err(format!(
-      "获取微信图片上传凭证异常 (HTTP {status}): {}",
+      "获取微信{label}上传凭证异常 (HTTP {status}): {}",
       clip_err_body(&body)
     ));
   }
   let val: Value = serde_json::from_str(&body)
-    .map_err(|e| format!("解析微信图片上传凭证失败: {e}"))?;
+    .map_err(|e| format!("解析微信{label}上传凭证失败: {e}"))?;
   if let Some(ret) = val.get("ret").and_then(|v| v.as_i64()) {
     if ret != 0 {
       let errmsg = val
         .get("errmsg")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
-      return Err(format!("获取微信图片上传凭证失败 ret={ret}: {errmsg}"));
+      return Err(format!("获取微信{label}上传凭证失败 ret={ret}: {errmsg}"));
     }
   }
   let upload_full_url = val.get("upload_full_url").and_then(|v| v.as_str());
@@ -921,7 +1097,7 @@ async fn upload_and_send_wechat_image(
             .map(ToString::to_string);
           let err_body = cdn_resp.text().await.unwrap_or_default();
           return Err(format!(
-            "微信 CDN 上传图片被拒绝 (HTTP {code}): {}",
+            "微信 CDN 上传{label}被拒绝 (HTTP {code}): {}",
             clip_err_body(err_hdr.as_deref().unwrap_or(&err_body))
           ));
         }
@@ -932,7 +1108,7 @@ async fn upload_and_send_wechat_image(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("server error")
             .to_string();
-          last_cdn_err = Some(format!("微信 CDN 上传失败 (HTTP {code}): {err_hdr}"));
+          last_cdn_err = Some(format!("微信 CDN 上传{label}失败 (HTTP {code}): {err_hdr}"));
         } else if let Some(param) = cdn_resp
           .headers()
           .get("x-encrypted-param")
@@ -947,36 +1123,45 @@ async fn upload_and_send_wechat_image(
         }
       }
       Err(err) => {
-        last_cdn_err = Some(format!("微信 CDN 上传网络失败: {err}"));
+        last_cdn_err = Some(format!("微信 CDN 上传{label}网络失败: {err}"));
       }
     }
     if attempt < WECHAT_CDN_UPLOAD_MAX_RETRIES {
       tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
     }
   }
-  let download_param =
-    download_param.ok_or_else(|| last_cdn_err.unwrap_or_else(|| "微信 CDN 上传失败".to_string()))?;
+  let download_param = download_param
+    .ok_or_else(|| last_cdn_err.unwrap_or_else(|| format!("微信 CDN 上传{label}失败")))?;
 
+  Ok(WechatCdnUploaded {
+    download_param,
+    aeskey_hex,
+    rawsize,
+    ciphertext_len: filesize,
+  })
+}
+
+async fn post_wechat_send_payload(
+  client: &reqwest::Client,
+  base_url: &str,
+  bot_token: &str,
+  payload: &Value,
+  label: &str,
+) -> Result<(), String> {
+  let norm_base = normalize_wechat_base_url(base_url);
   let send_url = format!("{norm_base}/ilink/bot/sendmessage");
-  let payload = build_wechat_image_send_payload(
-    to_user_id,
-    context_token,
-    &download_param,
-    &aeskey_hex,
-    filesize,
-  );
   let send_resp = client
     .post(&send_url)
     .headers(build_wechat_headers(Some(bot_token)))
-    .json(&payload)
+    .json(payload)
     .send()
     .await
-    .map_err(|e| format!("微信发送图片消息失败: {e}"))?;
+    .map_err(|e| format!("微信发送{label}消息失败: {e}"))?;
   let send_status = send_resp.status();
   let send_body = send_resp.text().await.unwrap_or_default();
   if !send_status.is_success() {
     return Err(format!(
-      "微信发送图片消息异常 (HTTP {send_status}): {}",
+      "微信发送{label}消息异常 (HTTP {send_status}): {}",
       clip_err_body(&send_body)
     ));
   }
@@ -987,11 +1172,73 @@ async fn upload_and_send_wechat_image(
           .get("errmsg")
           .and_then(|m| m.as_str())
           .unwrap_or("unknown");
-        return Err(format!("微信发送图片消息返回错误 ret={ret}: {errmsg}"));
+        return Err(format!("微信发送{label}消息返回错误 ret={ret}: {errmsg}"));
       }
     }
   }
   Ok(())
+}
+
+async fn upload_and_send_wechat_image(
+  client: &reqwest::Client,
+  base_url: &str,
+  bot_token: &str,
+  to_user_id: &str,
+  context_token: &str,
+  image: &ImOutboundImage,
+) -> Result<(), String> {
+  if image.bytes.is_empty() {
+    return Err("待发送图片内容为空".to_string());
+  }
+  let plaintext = maybe_compress_image_for_wechat(image.bytes.clone());
+  if plaintext.len() > WECHAT_IMAGE_MAX_BYTES {
+    return Err(format!(
+      "图片体积过大（{} 字节，超过 20MB 上限）",
+      plaintext.len()
+    ));
+  }
+  let uploaded =
+    upload_bytes_to_wechat_cdn(client, base_url, bot_token, to_user_id, 1, &plaintext, "图片")
+      .await?;
+  let payload = build_wechat_image_send_payload(
+    to_user_id,
+    context_token,
+    &uploaded.download_param,
+    &uploaded.aeskey_hex,
+    uploaded.ciphertext_len,
+  );
+  post_wechat_send_payload(client, base_url, bot_token, &payload, "图片").await
+}
+
+async fn upload_and_send_wechat_file(
+  client: &reqwest::Client,
+  base_url: &str,
+  bot_token: &str,
+  to_user_id: &str,
+  context_token: &str,
+  file: &ImOutboundFile,
+) -> Result<(), String> {
+  if file.bytes.is_empty() {
+    return Err("待发送文件内容为空".to_string());
+  }
+  if file.bytes.len() > WECHAT_FILE_MAX_BYTES {
+    return Err(format!(
+      "文件体积过大（{} 字节，超过 50MB 上限）",
+      file.bytes.len()
+    ));
+  }
+  let uploaded =
+    upload_bytes_to_wechat_cdn(client, base_url, bot_token, to_user_id, 3, &file.bytes, "文件")
+      .await?;
+  let payload = build_wechat_file_send_payload(
+    to_user_id,
+    context_token,
+    &uploaded.download_param,
+    &uploaded.aeskey_hex,
+    &file.name,
+    uploaded.rawsize,
+  );
+  post_wechat_send_payload(client, base_url, bot_token, &payload, "文件").await
 }
 
 async fn download_wechat_inbound_images(
@@ -1057,6 +1304,79 @@ async fn download_wechat_inbound_images(
     let size = plaintext.len();
     attachments.push(crate::protocol_client::DirectUploadAttachment {
       name: format!("wechat-image-{}.{ext}", idx + 1),
+      mime_type: mime.to_string(),
+      data_base64: BASE64.encode(&plaintext),
+      size,
+      local_path: None,
+      extracted_text: None,
+    });
+  }
+
+  (attachments, errors)
+}
+
+async fn download_wechat_inbound_files(
+  client: &reqwest::Client,
+  files: &[WechatInboundFile],
+  max_count: usize,
+) -> (Vec<crate::protocol_client::DirectUploadAttachment>, Vec<String>) {
+  let mut attachments = Vec::new();
+  let mut errors = Vec::new();
+
+  for (idx, file) in files.iter().take(max_count.min(WECHAT_MAX_FILES_PER_MSG)).enumerate() {
+    let url = match build_wechat_cdn_download_url(
+      &file.encrypt_query_param,
+      file.full_url.as_deref(),
+    ) {
+      Ok(u) => u,
+      Err(err) => {
+        errors.push(err);
+        continue;
+      }
+    };
+    let aes_key = match parse_wechat_aes_key(None, file.media_aes_key_b64.as_deref()) {
+      Ok(k) => k,
+      Err(err) => {
+        errors.push(err);
+        continue;
+      }
+    };
+    let mut resp = match client.get(&url).send().await {
+      Ok(r) => r,
+      Err(err) => {
+        errors.push(format!("下载微信文件失败: {err}"));
+        continue;
+      }
+    };
+    if !resp.status().is_success() {
+      errors.push(format!("微信 CDN 下载文件异常 (HTTP {})", resp.status()));
+      continue;
+    }
+    let Some(raw_downloaded) =
+      crate::protocol_client::read_media_bytes(&mut resp, WECHAT_FILE_MAX_BYTES + 64).await
+    else {
+      errors.push("微信文件为空或超过 50MB 大小限制".to_string());
+      continue;
+    };
+    let plaintext = match aes_key {
+      Some(key) => match decrypt_aes_128_ecb_pkcs7(&raw_downloaded, &key) {
+        Ok(dec) => dec,
+        Err(err) => {
+          errors.push(err);
+          continue;
+        }
+      },
+      None => raw_downloaded,
+    };
+    if plaintext.is_empty() || plaintext.len() > WECHAT_FILE_MAX_BYTES {
+      errors.push("解密后的微信文件体积异常".to_string());
+      continue;
+    }
+    let safe_name = sanitize_wechat_filename(&file.file_name, idx + 1);
+    let mime = infer_file_mime_type(&safe_name, &plaintext);
+    let size = plaintext.len();
+    attachments.push(crate::protocol_client::DirectUploadAttachment {
+      name: safe_name,
       mime_type: mime.to_string(),
       data_base64: BASE64.encode(&plaintext),
       size,
@@ -1243,6 +1563,49 @@ fn extract_wechat_image_item(item: &Value) -> Option<WechatInboundImage> {
   })
 }
 
+fn extract_wechat_file_item(item: &Value) -> Option<WechatInboundFile> {
+  let itype = item.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
+  if itype != 4 {
+    return None;
+  }
+  let file_item = item.get("file_item")?;
+  let media = file_item.get("media")?;
+  let encrypt_query_param = media
+    .get("encrypt_query_param")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .unwrap_or("")
+    .to_string();
+  let full_url = media
+    .get("full_url")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  if encrypt_query_param.is_empty() && full_url.is_none() {
+    return None;
+  }
+  let media_aes_key_b64 = media
+    .get("aes_key")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let file_name = file_item
+    .get("file_name")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or("wechat-file.bin")
+    .to_string();
+  Some(WechatInboundFile {
+    encrypt_query_param,
+    full_url,
+    media_aes_key_b64,
+    file_name,
+  })
+}
+
 pub fn parse_wechat_inbound_msgs(
   channel_id: &str,
   channel_name: &str,
@@ -1276,6 +1639,8 @@ pub fn parse_wechat_inbound_msgs(
     let mut parts = Vec::new();
     let mut main_images = Vec::new();
     let mut ref_images = Vec::new();
+    let mut main_files = Vec::new();
+    let mut ref_files = Vec::new();
     if let Some(items) = m.get("item_list").and_then(|v| v.as_array()) {
       for item in items {
         let itype = item.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1294,12 +1659,22 @@ pub fn parse_wechat_inbound_msgs(
               if ref_images.len() < WECHAT_MAX_IMAGES_PER_MSG {
                 ref_images.push(img);
               }
+            } else if let Some(file) = extract_wechat_file_item(ref_item) {
+              if ref_files.len() < WECHAT_MAX_FILES_PER_MSG {
+                ref_files.push(file);
+              }
             }
           }
         } else if itype == 2 {
           if let Some(img) = extract_wechat_image_item(item) {
             if main_images.len() < WECHAT_MAX_IMAGES_PER_MSG {
               main_images.push(img);
+            }
+          }
+        } else if itype == 4 {
+          if let Some(file) = extract_wechat_file_item(item) {
+            if main_files.len() < WECHAT_MAX_FILES_PER_MSG {
+              main_files.push(file);
             }
           }
         } else if itype == 3 {
@@ -1323,13 +1698,19 @@ pub fn parse_wechat_inbound_msgs(
         }
       }
     }
-    let wechat_images = if !main_images.is_empty() {
+    let has_main_media = !main_images.is_empty() || !main_files.is_empty();
+    let wechat_images = if has_main_media {
       main_images
     } else {
       ref_images
     };
+    let wechat_files = if has_main_media {
+      main_files
+    } else {
+      ref_files
+    };
     let text = parts.join("\n").trim().to_string();
-    if text.is_empty() && wechat_images.is_empty() {
+    if text.is_empty() && wechat_images.is_empty() && wechat_files.is_empty() {
       continue;
     }
 
@@ -1351,11 +1732,16 @@ pub fn parse_wechat_inbound_msgs(
           .or_else(|| m.get("create_time"))
           .and_then(|v| v.as_i64())
           .unwrap_or(0);
-        let img_hint: String = wechat_images
+        let media_hint: String = wechat_images
           .first()
           .map(|im| im.encrypt_query_param.chars().take(16).collect())
+          .or_else(|| {
+            wechat_files
+              .first()
+              .map(|f| f.encrypt_query_param.chars().take(16).collect())
+          })
           .unwrap_or_default();
-        format!("{sender_id}:{ct}:{context_token}:{img_hint}")
+        format!("{sender_id}:{ct}:{context_token}:{media_hint}")
       });
 
     let short_sender: String = sender_id.chars().take(16).collect();
@@ -1372,6 +1758,7 @@ pub fn parse_wechat_inbound_msgs(
         reply_token: context_token,
         text,
         wechat_images,
+        wechat_files,
       },
     ));
   }
@@ -1436,6 +1823,7 @@ pub fn parse_qq_dispatch_event(
         reply_token: msg_id,
         text: content,
         wechat_images: Vec::new(),
+        wechat_files: Vec::new(),
       })
     }
     "GROUP_AT_MESSAGE_CREATE" => {
@@ -1475,6 +1863,7 @@ pub fn parse_qq_dispatch_event(
         reply_token: msg_id,
         text: content,
         wechat_images: Vec::new(),
+        wechat_files: Vec::new(),
       })
     }
     _ => None,
@@ -1857,7 +2246,7 @@ async fn handle_inbound_message(
     map.insert(channel_id.clone(), sink.clone());
   }
 
-  if msg.wechat_images.is_empty() {
+  if msg.wechat_images.is_empty() && msg.wechat_files.is_empty() {
     if let Some(cmd) = parse_im_command(&msg.text) {
     let help_text = "叠号控制指令：\n• /m：查看当前群成员与编号（配合 @1 或 @平台名 点名）\n• /mode [并行|评审|接力|指挥官]：查看或切换群聊模式\n• /commander 编号或名称：指定群指挥官\n• /group [群名]：查看全部群聊 / 切换目标群\n• /accounts：查看全部账号，/chat 账号名：切单聊\n• /status：查看当前绑定目标与模式\n• @1 @3 问题 或 @muse 问题：指定 1 个或多个成员回复";
     let needs_admin = matches!(
@@ -2097,21 +2486,41 @@ async fn handle_inbound_message(
   sink.send_typing().await;
 
   let mut inbound_attachments: Vec<crate::protocol_client::DirectUploadAttachment> = Vec::new();
-  if !msg.wechat_images.is_empty() {
+  if !msg.wechat_images.is_empty() || !msg.wechat_files.is_empty() {
     if let Some(wx_client) = sink.wechat_client() {
-      let (downloaded, dl_errors) =
-        download_wechat_inbound_images(wx_client, &msg.wechat_images).await;
-      inbound_attachments = downloaded;
+      let mut dl_errors: Vec<String> = Vec::new();
+      if !msg.wechat_images.is_empty() {
+        let (downloaded, errs) =
+          download_wechat_inbound_images(wx_client, &msg.wechat_images).await;
+        inbound_attachments.extend(downloaded);
+        dl_errors.extend(errs);
+      }
+      if !msg.wechat_files.is_empty() {
+        let remaining = WECHAT_MAX_ATTACHMENTS_PER_MSG.saturating_sub(inbound_attachments.len());
+        if remaining > 0 {
+          let (downloaded, errs) =
+            download_wechat_inbound_files(wx_client, &msg.wechat_files, remaining).await;
+          inbound_attachments.extend(downloaded);
+          dl_errors.extend(errs);
+        }
+      }
       if !dl_errors.is_empty() {
         let first_dl_err = dl_errors[0].clone();
-        eprintln!("[im_channel] 微信入站图片下载存在失败: {}", dl_errors.join("; "));
+        eprintln!("[im_channel] 微信入站附件下载存在失败: {}", dl_errors.join("; "));
         runtime.update_status_for_gen(gen_id, &channel_id, |st| {
           st.last_error = Some(clip_err_body(&first_dl_err));
         });
         if inbound_attachments.is_empty() && msg.text.trim().is_empty() {
           if !*stop_rx.borrow() {
+            let kind_label = if !msg.wechat_files.is_empty() && msg.wechat_images.is_empty() {
+              "文件"
+            } else if !msg.wechat_images.is_empty() && msg.wechat_files.is_empty() {
+              "图片"
+            } else {
+              "附件"
+            };
             let _ = sink
-              .send_text(&format!("收到图片，但拉取/解密失败：{first_dl_err}"))
+              .send_text(&format!("收到{kind_label}，但拉取/解密失败：{first_dl_err}"))
               .await;
           }
           return;
@@ -2180,7 +2589,13 @@ async fn handle_inbound_message(
         return;
       };
       let effective_prompt = if msg.text.trim().is_empty() && !inbound_attachments.is_empty() {
-        "请查看并分析我发送的图片。"
+        if !msg.wechat_files.is_empty() && msg.wechat_images.is_empty() {
+          "请查看并分析我发送的文件。"
+        } else if !msg.wechat_images.is_empty() && msg.wechat_files.is_empty() {
+          "请查看并分析我发送的图片。"
+        } else {
+          "请查看并分析我发送的附件。"
+        }
       } else {
         msg.text.as_str()
       };
@@ -3129,5 +3544,111 @@ mod tests {
     assert_eq!(detect_image_mime_and_ext(&[0xff, 0xd8, 0xff, 0xe0]), ("image/jpeg", "jpg"));
     assert_eq!(detect_image_mime_and_ext(b"GIF89a..."), ("image/gif", "gif"));
     assert_eq!(detect_image_mime_and_ext(b"RIFF1234WEBP"), ("image/webp", "webp"));
+  }
+
+  #[test]
+  fn wechat_file_inbound_outbound_and_mime_inference_work() {
+    let key_hex = "00112233445566778899aabbccddeeff";
+    let key_b64 = BASE64.encode(key_hex.as_bytes());
+    let payload = json!({
+      "ret": 0,
+      "msgs": [
+        {
+          "from_user_id": "u_file@im.wechat",
+          "message_id": "90101",
+          "message_type": 1,
+          "context_token": "ct_f1",
+          "item_list": [
+            {
+              "type": 4,
+              "file_item": {
+                "file_name": "实验报告.pdf",
+                "len": "12345",
+                "media": {
+                  "encrypt_query_param": "eqp_file_1",
+                  "aes_key": key_b64
+                }
+              }
+            }
+          ]
+        },
+        {
+          "from_user_id": "u_file_ref@im.wechat",
+          "client_id": "c_fref",
+          "message_type": 1,
+          "context_token": "ct_f2",
+          "item_list": [
+            {
+              "type": 1,
+              "text_item": { "text": "帮我总结这个表格" },
+              "ref_msg": {
+                "message_item": {
+                  "type": 4,
+                  "file_item": {
+                    "file_name": "data.xlsx",
+                    "media": {
+                      "encrypt_query_param": "eqp_file_ref",
+                      "aes_key": key_b64
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    });
+    let parsed = parse_wechat_inbound_msgs("ch1", "微信", &payload);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, "90101");
+    assert_eq!(parsed[0].1.text, "");
+    assert_eq!(parsed[0].1.wechat_files.len(), 1);
+    assert_eq!(parsed[0].1.wechat_files[0].file_name, "实验报告.pdf");
+    assert_eq!(parsed[0].1.wechat_files[0].encrypt_query_param, "eqp_file_1");
+
+    assert_eq!(parsed[1].1.text, "帮我总结这个表格");
+    assert_eq!(parsed[1].1.wechat_files.len(), 1);
+    assert_eq!(parsed[1].1.wechat_files[0].file_name, "data.xlsx");
+
+    let send_file = build_wechat_file_send_payload(
+      "u1",
+      "ct1",
+      "dl_file_param",
+      key_hex,
+      "../目录/汇总报告.docx",
+      4096,
+    );
+    assert_eq!(send_file["msg"]["item_list"][0]["type"], 4);
+    assert_eq!(
+      send_file["msg"]["item_list"][0]["file_item"]["file_name"],
+      "汇总报告.docx"
+    );
+    assert_eq!(send_file["msg"]["item_list"][0]["file_item"]["len"], "4096");
+    assert_eq!(
+      send_file["msg"]["item_list"][0]["file_item"]["media"]["encrypt_query_param"],
+      "dl_file_param"
+    );
+    assert_eq!(
+      send_file["msg"]["item_list"][0]["file_item"]["media"]["aes_key"],
+      "MDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmY="
+    );
+    assert_eq!(
+      send_file["msg"]["item_list"][0]["file_item"]["media"]["encrypt_type"],
+      1
+    );
+
+    assert_eq!(sanitize_wechat_filename("../../evil/test.txt", 1), "test.txt");
+    assert_eq!(sanitize_wechat_filename("   ...  ", 2), "wechat-file-2.bin");
+    assert_eq!(infer_file_mime_type("a.pdf", b""), "application/pdf");
+    assert_eq!(
+      infer_file_mime_type("a.docx", b""),
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(
+      infer_file_mime_type("a.xlsx", b""),
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    assert_eq!(infer_file_mime_type("noext", b"%PDF-1.7"), "application/pdf");
+    assert_eq!(infer_file_mime_type("noext", b"hello world"), "text/plain");
   }
 }

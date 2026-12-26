@@ -133,37 +133,58 @@ impl SessionManager {
         )
         .await
     };
-    let images = self.extract_im_outbound_images(app, &cached_media).await;
+    let (images, files) = self.extract_im_outbound_media(app, &cached_media).await;
     Ok(crate::im_channel::ImTurnReply {
       text: clean_text,
       images,
+      files,
     })
   }
 
   #[cfg(desktop)]
-  async fn extract_im_outbound_images(
+  async fn extract_im_outbound_media(
     &self,
     app: &AppHandle,
     media: &[GroupMediaAttachment],
-  ) -> Vec<crate::im_channel::ImOutboundImage> {
+  ) -> (
+    Vec<crate::im_channel::ImOutboundImage>,
+    Vec<crate::im_channel::ImOutboundFile>,
+  ) {
     let mut images = Vec::new();
+    let mut files = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
 
     for item in media {
-      if images.len() >= 6 {
+      if images.len() >= 6 && files.len() >= 6 {
         break;
       }
-      let is_image_hint = item.kind.eq_ignore_ascii_case("image")
-        || item
-          .mime_type
-          .as_deref()
-          .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
-        || item
-          .url
-          .trim()
-          .to_ascii_lowercase()
-          .starts_with("data:image/");
-      if !is_image_hint {
+      let kind_l = item.kind.trim().to_ascii_lowercase();
+      let mime_l = item
+        .mime_type
+        .as_deref()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+      let url_l = item.url.trim().to_ascii_lowercase();
+      let name_l = item
+        .name
+        .as_deref()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+      if kind_l == "video" || mime_l.starts_with("video/") || url_l.starts_with("data:video/") {
+        continue;
+      }
+
+      let is_svg = mime_l == "image/svg+xml" || name_l.ends_with(".svg");
+      let is_image_hint = !is_svg
+        && (kind_l == "image"
+          || mime_l.starts_with("image/")
+          || url_l.starts_with("data:image/"));
+
+      if is_image_hint && images.len() >= 6 {
+        continue;
+      }
+      if !is_image_hint && files.len() >= 6 {
         continue;
       }
 
@@ -178,6 +199,11 @@ impl SessionManager {
         continue;
       }
 
+      let max_bytes: usize = if is_image_hint {
+        20 * 1024 * 1024
+      } else {
+        50 * 1024 * 1024
+      };
       let mut bytes_opt: Option<Vec<u8>> = None;
       let mut mime_opt = item.mime_type.clone();
 
@@ -190,7 +216,7 @@ impl SessionManager {
         if let Ok(safe_name) = Self::validate_media_cache_filename(cache_file) {
           if let Ok(path) = self.ensure_media_cache_file_local(app, safe_name).await {
             if let Ok(meta) = std::fs::metadata(&path) {
-              if meta.len() > 0 && meta.len() <= 20 * 1024 * 1024 {
+              if meta.len() > 0 && meta.len() <= max_bytes as u64 {
                 if let Ok(raw) = std::fs::read(&path) {
                   bytes_opt = Some(raw);
                 }
@@ -202,7 +228,7 @@ impl SessionManager {
 
       if bytes_opt.is_none() && item.url.trim().starts_with("data:") {
         if let Some((mime, raw)) = Self::decode_data_url_bytes(item.url.trim()) {
-          if !raw.is_empty() && raw.len() <= 20 * 1024 * 1024 {
+          if !raw.is_empty() && raw.len() <= max_bytes {
             mime_opt = Some(mime);
             bytes_opt = Some(raw);
           }
@@ -212,30 +238,74 @@ impl SessionManager {
       let Some(bytes) = bytes_opt else {
         continue;
       };
-      if let Some(magic_mime) = Self::detect_media_mime_from_magic(&bytes) {
-        if !magic_mime.starts_with("image/") {
-          continue;
-        }
-        mime_opt = Some(magic_mime.to_string());
-      }
-      let (fallback_mime, ext) = crate::im_channel::detect_image_mime_and_ext(&bytes);
-      let final_mime = mime_opt
-        .filter(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
-        .unwrap_or_else(|| fallback_mime.to_string());
-      let name = item
-        .name
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("reply-image-{}.{ext}", images.len() + 1));
 
-      images.push(crate::im_channel::ImOutboundImage {
-        bytes,
-        mime_type: final_mime,
-        name,
-      });
+      if is_image_hint {
+        if let Some(magic_mime) = Self::detect_media_mime_from_magic(&bytes) {
+          if !magic_mime.starts_with("image/") {
+            if !magic_mime.starts_with("video/") && files.len() < 6 {
+              let ext = Self::safe_media_cache_ext(Some(magic_mime), item.name.as_deref(), &item.url);
+              let fallback_name = item
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("reply-file-{}.{ext}", files.len() + 1));
+              files.push(crate::im_channel::ImOutboundFile {
+                bytes,
+                mime_type: magic_mime.to_string(),
+                name: crate::im_channel::sanitize_wechat_filename(&fallback_name, files.len() + 1),
+              });
+            }
+            continue;
+          }
+          mime_opt = Some(magic_mime.to_string());
+        }
+        let (fallback_mime, ext) = crate::im_channel::detect_image_mime_and_ext(&bytes);
+        let final_mime = mime_opt
+          .filter(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
+          .unwrap_or_else(|| fallback_mime.to_string());
+        let name = item
+          .name
+          .clone()
+          .filter(|s| !s.trim().is_empty())
+          .unwrap_or_else(|| format!("reply-image-{}.{ext}", images.len() + 1));
+
+        images.push(crate::im_channel::ImOutboundImage {
+          bytes,
+          mime_type: final_mime,
+          name,
+        });
+      } else {
+        if let Some(magic_mime) = Self::detect_media_mime_from_magic(&bytes) {
+          if magic_mime.starts_with("video/") {
+            continue;
+          }
+        }
+        let raw_name = item
+          .name
+          .clone()
+          .filter(|s| !s.trim().is_empty())
+          .unwrap_or_else(|| {
+            let ext = Self::safe_media_cache_ext(
+              mime_opt.as_deref(),
+              item.local_path.as_deref(),
+              &item.url,
+            );
+            format!("reply-file-{}.{ext}", files.len() + 1)
+          });
+        let safe_name = crate::im_channel::sanitize_wechat_filename(&raw_name, files.len() + 1);
+        let inferred = crate::im_channel::infer_file_mime_type(&safe_name, &bytes);
+        let final_mime = mime_opt
+          .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("application/octet-stream"))
+          .unwrap_or_else(|| inferred.to_string());
+        files.push(crate::im_channel::ImOutboundFile {
+          bytes,
+          mime_type: final_mime,
+          name: safe_name,
+        });
+      }
     }
 
-    images
+    (images, files)
   }
 
   #[cfg(desktop)]
@@ -1046,7 +1116,7 @@ impl SessionManager {
             } else {
               all_round_media.as_slice()
             };
-            let images = self.extract_im_outbound_images(app, chosen_media).await;
+            let (images, files) = self.extract_im_outbound_media(app, chosen_media).await;
             let formatted_text = if text.is_empty() {
               String::new()
             } else {
@@ -1055,20 +1125,23 @@ impl SessionManager {
             return Ok(crate::im_channel::ImTurnReply {
               text: formatted_text,
               images,
+              files,
             });
           }
           if finished_replies.len() == 1 {
-            let images = self.extract_im_outbound_images(app, &finished_replies[0].3).await;
+            let (images, files) = self.extract_im_outbound_media(app, &finished_replies[0].3).await;
             return Ok(crate::im_channel::ImTurnReply {
               text: finished_replies[0].2.clone(),
               images,
+              files,
             });
           }
         } else if finished_replies.len() == 1 {
-          let images = self.extract_im_outbound_images(app, &finished_replies[0].3).await;
+          let (images, files) = self.extract_im_outbound_media(app, &finished_replies[0].3).await;
           return Ok(crate::im_channel::ImTurnReply {
             text: finished_replies[0].2.clone(),
             images,
+            files,
           });
         }
 
@@ -1081,10 +1154,11 @@ impl SessionManager {
           })
           .collect::<Vec<_>>()
           .join("\n\n---\n\n");
-        let images = self.extract_im_outbound_images(app, &all_round_media).await;
+        let (images, files) = self.extract_im_outbound_media(app, &all_round_media).await;
         return Ok(crate::im_channel::ImTurnReply {
           text: formatted,
           images,
+          files,
         });
       }
     }
