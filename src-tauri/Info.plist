@@ -6,5 +6,7 @@
   <string>用于在 AI 助手页面中进行实时语音对话</string>
   <key>NSCameraUsageDescription</key>
   <string>用于在 AI 助手页面中进行视频通话或扫码</string>
+  <key>LSUIElement</key>
+  <true/>
 </dict>
 </plist>

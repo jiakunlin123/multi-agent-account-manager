@@ -184,6 +184,20 @@ pub fn disable_macos_app_nap() {
   }
 }
 
+#[cfg(target_os = "macos")]
+pub fn activate_macos_app() {
+  use objc2::runtime::{AnyClass, AnyObject, Bool};
+  unsafe {
+    let Some(cls) = AnyClass::get(c"NSApplication") else {
+      return;
+    };
+    let app: *mut AnyObject = objc2::msg_send![cls, sharedApplication];
+    if !app.is_null() {
+      let _: () = objc2::msg_send![app, activateIgnoringOtherApps: Bool::YES];
+    }
+  }
+}
+
 #[cfg(desktop)]
 pub fn shutdown_prevent_sleep() {
   set_prevent_sleep(false);

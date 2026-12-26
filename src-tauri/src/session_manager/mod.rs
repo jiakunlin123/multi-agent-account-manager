@@ -2593,6 +2593,8 @@ impl SessionManager {
     if visible && focused {
       let _ = win.hide();
     } else {
+      #[cfg(target_os = "macos")]
+      let _ = app.run_on_main_thread(crate::platform::activate_macos_app);
       let _ = win.unminimize();
       let _ = win.show();
       let _ = win.set_focus();

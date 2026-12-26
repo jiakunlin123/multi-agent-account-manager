@@ -4074,6 +4074,8 @@ pub fn run() {
       }
     }
     if let Some(win) = app.get_window("main") {
+      #[cfg(target_os = "macos")]
+      let _ = app.run_on_main_thread(platform::activate_macos_app);
       let _ = win.unminimize();
       let _ = win.show();
       let _ = win.set_focus();
@@ -4148,7 +4150,10 @@ pub fn run() {
           quit: quit_item,
         });
         #[cfg(target_os = "macos")]
-        platform::disable_macos_app_nap();
+        {
+          app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+          platform::disable_macos_app_nap();
+        }
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
         let saved_win_state = load_desktop_window_state(&win_state_path);
@@ -4213,11 +4218,15 @@ pub fn run() {
         }
         let initial_zoom = session_mgr.ui_zoom_factor();
         #[cfg(target_os = "macos")]
-        platform::position_macos_traffic_lights(
-          &main_window,
-          28.0 * initial_zoom,
-          39.0 * initial_zoom,
-        );
+        {
+          platform::position_macos_traffic_lights(
+            &main_window,
+            28.0 * initial_zoom,
+            39.0 * initial_zoom,
+          );
+          platform::activate_macos_app();
+          let _ = main_window.set_focus();
+        }
 
         #[cfg(windows)]
         let win_wv_base_dir = app
@@ -4516,6 +4525,8 @@ pub fn run() {
           }
           #[cfg(desktop)]
           if let Some(win) = app_notif.get_window("main") {
+            #[cfg(target_os = "macos")]
+            let _ = app_notif.run_on_main_thread(platform::activate_macos_app);
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
@@ -4769,6 +4780,7 @@ pub fn run() {
       } = event
       {
         if let Some(win) = app_handle.get_window("main") {
+          let _ = app_handle.run_on_main_thread(platform::activate_macos_app);
           let _ = win.unminimize();
           let _ = win.show();
           let _ = win.set_focus();
