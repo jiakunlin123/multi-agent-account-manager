@@ -80,8 +80,177 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     muse_side_chat_title: Option<&str>,
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
   ) -> Result<String, String> {
+    self
+      .execute_bridge_ai_turn_reply_with_options(
+        app,
+        provider_id,
+        raw_uuid,
+        prompt,
+        attachments,
+        muse_side_chat_title,
+        progress_tx,
+        cancel_rx,
+      )
+      .await
+      .map(|(reply, _, _)| reply.text)
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn execute_im_direct_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    raw_uuid: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+  ) -> Result<crate::im_channel::ImTurnReply, String> {
+    let (reply, proxy_url, cookie_header) = self
+      .execute_bridge_ai_turn_reply_with_options(
+        app,
+        provider_id,
+        raw_uuid,
+        prompt,
+        attachments,
+        None,
+        None,
+        cancel_rx,
+      )
+      .await?;
+
+    let (clean_text, cached_media) = if provider_id.is_external() {
+      (reply.text, reply.media)
+    } else {
+      self
+        .process_reply_text_and_media(
+          reply.text,
+          reply.media,
+          provider_id,
+          proxy_url.as_ref(),
+          &cookie_header,
+        )
+        .await
+    };
+    let images = self.extract_im_outbound_images(app, &cached_media).await;
+    Ok(crate::im_channel::ImTurnReply {
+      text: clean_text,
+      images,
+    })
+  }
+
+  #[cfg(desktop)]
+  async fn extract_im_outbound_images(
+    &self,
+    app: &AppHandle,
+    media: &[GroupMediaAttachment],
+  ) -> Vec<crate::im_channel::ImOutboundImage> {
+    let mut images = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for item in media {
+      if images.len() >= 6 {
+        break;
+      }
+      let is_image_hint = item.kind.eq_ignore_ascii_case("image")
+        || item
+          .mime_type
+          .as_deref()
+          .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
+        || item
+          .url
+          .trim()
+          .to_ascii_lowercase()
+          .starts_with("data:image/");
+      if !is_image_hint {
+        continue;
+      }
+
+      let dedup_key = item
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| format!("local:{p}"))
+        .unwrap_or_else(|| format!("url:{}", item.url.trim()));
+      if !seen_keys.insert(dedup_key) {
+        continue;
+      }
+
+      let mut bytes_opt: Option<Vec<u8>> = None;
+      let mut mime_opt = item.mime_type.clone();
+
+      if let Some(cache_file) = item
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        if let Ok(safe_name) = Self::validate_media_cache_filename(cache_file) {
+          if let Ok(path) = self.ensure_media_cache_file_local(app, safe_name).await {
+            if let Ok(meta) = std::fs::metadata(&path) {
+              if meta.len() > 0 && meta.len() <= 20 * 1024 * 1024 {
+                if let Ok(raw) = std::fs::read(&path) {
+                  bytes_opt = Some(raw);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if bytes_opt.is_none() && item.url.trim().starts_with("data:") {
+        if let Some((mime, raw)) = Self::decode_data_url_bytes(item.url.trim()) {
+          if !raw.is_empty() && raw.len() <= 20 * 1024 * 1024 {
+            mime_opt = Some(mime);
+            bytes_opt = Some(raw);
+          }
+        }
+      }
+
+      let Some(bytes) = bytes_opt else {
+        continue;
+      };
+      if let Some(magic_mime) = Self::detect_media_mime_from_magic(&bytes) {
+        if !magic_mime.starts_with("image/") {
+          continue;
+        }
+        mime_opt = Some(magic_mime.to_string());
+      }
+      let (fallback_mime, ext) = crate::im_channel::detect_image_mime_and_ext(&bytes);
+      let final_mime = mime_opt
+        .filter(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
+        .unwrap_or_else(|| fallback_mime.to_string());
+      let name = item
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("reply-image-{}.{ext}", images.len() + 1));
+
+      images.push(crate::im_channel::ImOutboundImage {
+        bytes,
+        mime_type: final_mime,
+        name,
+      });
+    }
+
+    images
+  }
+
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  async fn execute_bridge_ai_turn_reply_with_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    raw_uuid: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    muse_side_chat_title: Option<&str>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+  ) -> Result<(crate::protocol_client::ProtocolReply, Option<Url>, String), String> {
     let uuid = if provider_id.is_external() {
       let trimmed = raw_uuid.trim();
       if trimmed.is_empty() {
@@ -175,7 +344,17 @@ impl SessionManager {
           }
         } => r,
       };
-      return res;
+      return res.map(|text| {
+        (
+          crate::protocol_client::ProtocolReply {
+            text,
+            media: Vec::new(),
+            thread_url: None,
+          },
+          None,
+          String::new(),
+        )
+      });
     }
 
     let cookie_header = self
@@ -305,7 +484,9 @@ impl SessionManager {
     };
 
     match outcome {
-      crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
+      crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+        Ok((reply, proxy_url, cookie_header))
+      }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
         self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
         Err(msg)
@@ -751,9 +932,15 @@ impl SessionManager {
     sender_label: &str,
     content: &str,
     target_members: Option<Vec<AccountKey>>,
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
     reply_mode: crate::storage::ImChannelReplyMode,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-  ) -> Result<String, String> {
+  ) -> Result<crate::im_channel::ImTurnReply, String> {
+    let atts_opt = if attachments.is_empty() {
+      None
+    } else {
+      Some(attachments)
+    };
     let (_, user_msg_id) = self
       .send_group_message_inner(
         app,
@@ -762,7 +949,7 @@ impl SessionManager {
         target_members,
         None,
         Some(sender_label.to_string()),
-        None,
+        atts_opt,
         None,
         None,
         None,
@@ -805,14 +992,18 @@ impl SessionManager {
               | GroupReplyStatus::WaitingApproval
           )
         });
-        let done_list: Vec<(String, Option<String>, String)> = round_msgs
+        let done_list: Vec<(String, Option<String>, String, Vec<GroupMediaAttachment>)> = round_msgs
           .iter()
-          .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
+          .filter(|m| {
+            m.status == GroupReplyStatus::Done
+              && (!m.content.trim().is_empty() || !m.media.is_empty())
+          })
           .map(|m| {
             (
               m.sender_name.clone(),
               m.stage_label.clone(),
               m.content.trim().to_string(),
+              m.media.clone(),
             )
           })
           .collect();
@@ -837,30 +1028,64 @@ impl SessionManager {
           return Err("群聊成员暂未返回有效回复".to_string());
         }
 
+        let mut all_round_media: Vec<GroupMediaAttachment> = Vec::new();
+        for (_, _, _, media) in &finished_replies {
+          all_round_media.extend(media.iter().cloned());
+        }
+
         if reply_mode == crate::storage::ImChannelReplyMode::Summary {
-          if let Some((speaker, _, text)) = finished_replies.iter().rev().find(|(_, stg, _)| {
-            stg
-              .as_deref()
-              .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
-          }) {
-            return Ok(format!("[{speaker} · 汇总]\n{text}"));
+          if let Some((speaker, _, text, summary_media)) =
+            finished_replies.iter().rev().find(|(_, stg, _, _)| {
+              stg
+                .as_deref()
+                .is_some_and(|s| s.starts_with("指挥汇总") || s == "综合定稿")
+            })
+          {
+            let chosen_media = if !summary_media.is_empty() {
+              summary_media.as_slice()
+            } else {
+              all_round_media.as_slice()
+            };
+            let images = self.extract_im_outbound_images(app, chosen_media).await;
+            let formatted_text = if text.is_empty() {
+              String::new()
+            } else {
+              format!("[{speaker} · 汇总]\n{text}")
+            };
+            return Ok(crate::im_channel::ImTurnReply {
+              text: formatted_text,
+              images,
+            });
           }
           if finished_replies.len() == 1 {
-            return Ok(finished_replies[0].2.clone());
+            let images = self.extract_im_outbound_images(app, &finished_replies[0].3).await;
+            return Ok(crate::im_channel::ImTurnReply {
+              text: finished_replies[0].2.clone(),
+              images,
+            });
           }
         } else if finished_replies.len() == 1 {
-          return Ok(finished_replies[0].2.clone());
+          let images = self.extract_im_outbound_images(app, &finished_replies[0].3).await;
+          return Ok(crate::im_channel::ImTurnReply {
+            text: finished_replies[0].2.clone(),
+            images,
+          });
         }
 
         let formatted = finished_replies
           .into_iter()
-          .map(|(speaker, stage, text)| match stage {
+          .filter(|(_, _, text, _)| !text.is_empty())
+          .map(|(speaker, stage, text, _)| match stage {
             Some(s) if !s.trim().is_empty() => format!("【{speaker} · {s}】\n{text}"),
             _ => format!("【{speaker}】\n{text}"),
           })
           .collect::<Vec<_>>()
           .join("\n\n---\n\n");
-        return Ok(formatted);
+        let images = self.extract_im_outbound_images(app, &all_round_media).await;
+        return Ok(crate::im_channel::ImTurnReply {
+          text: formatted,
+          images,
+        });
       }
     }
   }
